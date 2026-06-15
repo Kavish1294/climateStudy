@@ -5,3 +5,11 @@
 
 # Data
 archive/
+
+# MLflow local run tracking and artifacts
+/mlruns/
+/mlartifacts/
+/mlflow_artifacts/
+
+# Local SQLite databases used by MLflow
+*.db
