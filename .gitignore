@@ -5,6 +5,7 @@
 
 # Data
 archive/
+data/
 
 # MLflow local run tracking and artifacts
 /mlruns/
