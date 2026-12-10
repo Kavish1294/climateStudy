@@ -1,10 +1,11 @@
 # Climate-Change Archetypes 🌍
-### Clustering cities by their *warming fingerprint*, not their temperature
+### Clustering the land surface by its *warming fingerprint*, not its temperature
 
 An unsupervised + spatial machine-learning project built directly on **Berkeley Earth's gridded
-monthly NetCDF** release. Instead of asking *"which cities are hot?"* (a question whose answer is just
-*latitude*), it asks **"which cities have *changed* in the same way?"** — and then tests whether the
-resulting climate-change "archetypes" form coherent regions on the map.
+monthly NetCDF** release. Instead of asking *"which places are hot?"* (a question whose answer is just
+*latitude*), it asks **"which places have *changed* in the same way?"** — clustering **every 1° × 1° land
+grid cell** (~17,400 of them) — and then tests whether the resulting climate-change "archetypes" form
+coherent regions on the map.
 
 ---
 
@@ -56,27 +57,33 @@ discarded by this analysis anyway.
 ## Method
 
 ```
-load NetCDF → sample cities from the grid → engineer fingerprints → standardize → PCA
-   → GMM (pick k via BIC) → spatial validation (eta^2 vs latitude + Moran's I)
-   → archetype profiles → heat map → log to MLflow
+load NetCDF → every land grid cell → engineer fingerprints (vectorized) → standardize → PCA
+   → GMM (area-weighted fit, k at the BIC knee) → spatial validation (eta^2 vs latitude + Moran's I)
+   → archetype profiles → grid maps → log to MLflow
 ```
 
-1. **Sampling.** The gridded product has no notion of "cities", so `CITIES` (50 global locations, edit
-   freely) defines what to sample. Each city takes its **nearest grid cell**; if that cell is ocean/empty,
-   the loader searches neighbouring cells for the nearest one with real data and reports which cities moved.
-2. **Feature engineering** — per-city OLS trends, seasonal amplitude, and deseasonalized volatility,
-   computed only for cities with ≥ `MIN_YEARS` (60) of record so the slopes are meaningful.
+1. **Loading the grid.** The whole file is read as one *(months × cells)* array of absolute temperature.
+   Every cell with ≥ `MIN_YEARS` (60) of record since `START_YEAR` is kept — i.e. the land cells; ocean cells
+   are `NaN` and drop out. Antarctica (`LAT_MIN = -60`) is excluded because its early record is almost all
+   statistical infill. The 50 `CITIES` are no longer sampled; they are readable labels (see step 6).
+2. **Feature engineering** — OLS trends, seasonal amplitude, and deseasonalized volatility for all cells at
+   once, using a *(year × month × cell)* cube and closed-form NaN-aware slopes (~3 s for 17k cells). A check
+   cell re-computes 25 random cells with the original per-city pandas code and asserts they match.
 3. **PCA** — standardize the six features, keep the components covering ~90 % of variance.
 4. **Clustering — Gaussian Mixture Model**, chosen over K-Means because it fits elliptical clusters and
-   gives each city a **probability** of belonging to each archetype. Component count selected by minimizing
-   **BIC**; **DBSCAN** kept as an independent density-based cross-check; low-confidence cities are flagged
-   as **transition cities**.
+   gives each cell a **probability** of belonging to each archetype. It is fitted on an **area-weighted
+   sample** of 8,000 cells (probability ∝ cos latitude, so small high-latitude cells don't dominate) and then
+   assigns every cell. With this many points BIC keeps falling as components are added, so K is the **knee**
+   of the BIC curve, capped at 8 (the size of the map palette). **DBSCAN** is kept as an independent
+   density-based cross-check; low-confidence cells are flagged as **transition cells**.
 5. **Spatial validation (the core contribution).**
    - **η² ("is it just latitude?")** — variance in latitude vs. in the warming features explained by the
      cluster labels. If latitude isn't dominant, the archetypes carry real signal.
-   - **Moran's I (from scratch)** — great-circle KNN spatial weights + a 999-run permutation test on
-     `warming_rate`. Positive, significant I ⇒ warming is spatially clustered, not random.
-6. **Archetype profiles** — z-scored fingerprint heatmap + highest-confidence representative cities.
+   - **Moran's I (from scratch)** — great-circle KNN spatial weights (sparse, via a haversine BallTree)
+     + a 999-run permutation test on `warming_rate`. Positive, significant I ⇒ warming is spatially
+     clustered, not random.
+6. **Archetype profiles** — z-scored fingerprint heatmap, each archetype's share of land area, and which
+   label cities' grid cells fall in it.
 
 > **Why GMM and not spatially-constrained clustering?** Methods like SKATER/max-p force clusters to be
 > geographically contiguous — but then Moran's I can't serve as *independent* evidence of spatial structure
@@ -86,13 +93,12 @@ load NetCDF → sample cities from the grid → engineer fingerprints → standa
 
 ## Visualizations
 
-- **PCA scatter** — archetypes in feature space; point size = GMM assignment confidence.
-- **Interpolated heat map** — rather than one dot per city, the map paints a continuous field: at each point
-  it inverse-distance-weights the GMM archetype probabilities of nearby cities and blends the archetype
-  colors. Each archetype is tinted by its **average warming rate** on the `coolwarm` scale (blue = slower,
-  red = faster), so the legend doubles as a warming scale. The field fades out far from any station, so it
-  never invents a fingerprint over empty ocean. Renders on a Cartopy basemap, with a graceful fallback if
-  Cartopy isn't installed.
+- **PCA scatter** — archetypes in feature space, one point per grid cell.
+- **Archetype map** — every 1° land cell drawn in its archetype's color, with no interpolation: the map *is*
+  the data. Archetypes use a fixed categorical palette ordered by average warming rate (the legend lists each
+  one's °C/decade); faded cells are transition cells. Renders on a Cartopy basemap, with a graceful fallback
+  if Cartopy isn't installed.
+- **Warming-rate map** — each cell's own warming trend (°C/decade) on a sequential red scale.
 
 ---
 
@@ -125,25 +131,26 @@ supervised sweep. (Reach for W&B if you later want hosted dashboards or team col
 
 ## Caveats
 
-- **The heat map is interpolated** from sparse, unevenly spaced sample points — read it as *"where each
-  archetype dominates,"* not a physical reanalysis.
-- **Heat-map colors are relative** (min–max across archetypes), which is why each legend entry also prints
-  the actual °C/decade. For an absolute scale (white pinned at 0), swap `plt.Normalize` for
-  `matplotlib.colors.TwoSlopeNorm(vcenter=0, ...)`.
-- **Coastal cities may be sampled from an inland cell** when their own cell is under 5 % land; the loader
-  prints exactly which ones and stores the coordinates it actually used.
+- **Neighbouring cells are not independent.** Berkeley Earth builds the grid by kriging station data, so
+  nearby cells share information by construction and Moran's I comes out close to 1. Read the size of the
+  regions on the map, not just the p-value.
+- **Latitude is still a strong signal.** η² for latitude is about the same as for warming rate, so the
+  archetypes are partly latitudinal. The interesting structure is where they break from latitude bands
+  (e.g. the Sahara/Arabia desert archetype, the North American interior).
+- **K is a judgement call.** The knee rule plus the 8-color cap is a defensible default; override `best_n`
+  in the notebook to explore other values.
 - **GMM covariance:** `covariance_type="full"` is fine at this scale; drop to `"diag"` if a component's
-  covariance becomes unstable on a small city list.
+  covariance becomes unstable.
 
 ## Possible extensions
 
 1. **Sensitivity to the window** — re-run with `START_YEAR = 1950` and compare the MLflow runs. If the
    archetypes reorganize, the fingerprint is period-dependent, and that is worth reporting.
-2. **Sample the grid directly** (e.g. every land cell at 5° spacing) to cluster the whole land surface rather
-   than a chosen city list.
+2. **Go finer still** — Berkeley Earth's 0.25° high-resolution product has ~16× more cells; the vectorized
+   pipeline carries over unchanged.
 3. Swap PCA → UMAP for the 2-D embedding.
-4. Shade the map by GMM `confidence` to expose climate transition zones.
-5. Predict a city's archetype from geography alone (lat, lon, elevation, coastal distance) — how much of the
+4. Add a spatial smoothness term (e.g. a Markov random field over the grid) and compare against the plain GMM.
+5. Predict a cell's archetype from geography alone (lat, lon, elevation, coastal distance) — how much of the
    pattern is geographically determined?
 6. **TMAX vs TMIN** — Berkeley Earth ships both, and nights have warmed faster than days in many regions, so
    fingerprinting them separately is a genuinely open question.
